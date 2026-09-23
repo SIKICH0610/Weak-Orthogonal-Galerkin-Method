@@ -1,4 +1,5 @@
 # coding by zhaolong deng
+import math
 import numpy as np
 import sympy as sym
 import sympy as sp
@@ -15,6 +16,7 @@ def covariance_matrix(random_variable_vec, correlation_matrix):
     # correlation_matrix(np.matrix) : a N-N matrix that arrange the correlation of given number of random variables, following the graded lexicographic order
     assert len(random_variable_vec) == correlation_matrix.shape[0]
     assert np.array_equal(correlation_matrix, correlation_matrix.T)
+    correlation_matrix = np.array(correlation_matrix, dtype=float).copy()  # never mutate the caller's matrix
     for i in range(correlation_matrix.shape[0]):
         for j in range(correlation_matrix.shape[1]):
             correlation_matrix[i, j] = correlation_matrix[i, j] * random_variable_vec[i] * random_variable_vec[j]
@@ -75,7 +77,7 @@ def Hermite_generating(multivariable_density, set_of_variables, index_j):
     assert(len(set_of_variables) == len(index_j))
     diff_part = multivariable_density
     multivariable_density = (-1) ** sum(index_j)/multivariable_density
-    for i in range(len(set_of_variables) - 1):
+    for i in range(len(set_of_variables)):
         for j in range(index_j[i]):
             if index_j[i] != 0:
                 diff_part = sym.diff(diff_part, set_of_variables[i])
@@ -171,11 +173,20 @@ def single_index(array):
 
 
 
+def graded_index_list(num_of_random, max_degree):
+    '''All multi-indices in num_of_random variables with total degree 0..max_degree (graded lexicographic
+    order), i.e. the full PCE truncation basis -- not just the homogeneous top-degree slice.'''
+    indices = [tuple([0] * num_of_random)]  # degree 0: the constant/mean basis function
+    for degree in range(1, max_degree + 1):
+        indices.extend(single_index([degree] + [0] * (num_of_random - 1)))
+    return indices
+
+
 def lexicographic_order(num_of_random, expansion_degree):
     '''Generating the Lexicographic order within a matrix, the matrix will contain objects like [(0,0,0),(0,0,0)]'''
     # num_of_random(int): how many random variables are in the problem, using to determine the size of each index
     # expansion_degree(int): how many numbers are allowed in a single index
-    K = int(np.math.factorial(num_of_random + expansion_degree - 1)/(np.math.factorial(expansion_degree) * np.math.factorial(num_of_random - 1)))
+    K = int(math.factorial(num_of_random + expansion_degree - 1)/(math.factorial(expansion_degree) * math.factorial(num_of_random - 1)))
     result_matrix1 = np.empty((K, K), dtype=object)
     result_matrix2 = np.empty((K, K), dtype=object)
     multiindex = [[0] * (num_of_random) for _ in range(2)]
@@ -279,36 +290,45 @@ def make_symmetric(matrix):
             matrix[j][i] = matrix[i][j]
     return matrix
 
-def computing_coefficient(random_variable_vec, standard_dev, correlation_matrix, function_y):
+def computing_coefficient(random_variable_vec, standard_dev, correlation_matrix, function_y, expansion_degree=None):
     # random_variable_vec: getting the number of the input and using for generating the covariance matrix
     # correlation_matrix: using for generating the covariance matrix
     # function_y: a square-integrate function respect to the system
-    # expansion_degree: the maximum of expansion degree
+    # expansion_degree: the maximum PCE truncation degree M; defaults to num_of_random-1 for backward
+    #                    compatibility, but can be chosen independently of the number of random variables.
     # standard_dev(list): a list that contains all the standard deviation of the random variables.
     num_of_random = len(random_variable_vec)
-    expansion_degree = num_of_random - 1
+    if expansion_degree is None:
+        expansion_degree = num_of_random - 1
     cov_matrix = covariance_matrix(standard_dev, correlation_matrix) # OK
-    Matrix_A_index = lexicographic_order(num_of_random, expansion_degree)
-    K = int(np.math.factorial(num_of_random + expansion_degree - 1)/(np.math.factorial(expansion_degree) * np.math.factorial(num_of_random - 1)))
+
+    # Full graded 0..expansion_degree basis (includes the constant/mean term), not just the
+    # homogeneous top-degree slice -- otherwise no function with nonzero mean/lower-order content
+    # could ever be represented.
+    index_array = graded_index_list(num_of_random, expansion_degree)
+    K = len(index_array)
 
     Matrix_A = np.zeros((K, K))
     vector_b = np.zeros(K)
-    index_array = np.array([expansion_degree] + [0] * expansion_degree)
-    index_array = single_index(index_array)
 
-    Matrix_A_index = make_symmetric(Matrix_A_index)
-    negative_estimating_region = [-1] * num_of_random
-    print(Matrix_A_index)
-    positive_estimating_region = [1] * num_of_random
-    print(K)
+    # Self-normalizing (ratio) importance-sampling estimate of E_xi[g(xi)] under the xi~N(0,cov_matrix)
+    # measure, using uniform samples over a box wide enough to cover the Gaussian's mass: both the box
+    # volume and the missing normalizing constant of the density cancel in the ratio.
+    box_radius = 6 * max(standard_dev)
+    negative_estimating_region = [-box_radius] * num_of_random
+    positive_estimating_region = [box_radius] * num_of_random
+    density = characteristic_function(cov_matrix, random_variable_vec)
+    density_mass = qmc_integration(density, random_variable_vec, negative_estimating_region, positive_estimating_region, 20000)
+
+    hermite_polys = [multivariate_hermite_polynomial_from_covariance(cov_matrix, random_variable_vec, idx)
+                      for idx in index_array]
+
     for i in range(K):
-        hermite_poly = multivariate_hermite_polynomial_from_covariance(cov_matrix, random_variable_vec, index_array[i])
-        # function = sp.simplify(function_y * hermite_poly)
-        vector_b[i] = qmc_integration(function_y, random_variable_vec, negative_estimating_region, positive_estimating_region, 8000) * \
-                      qmc_integration(hermite_poly, random_variable_vec, negative_estimating_region, positive_estimating_region, 8000)
+        vector_b[i] = qmc_integration(function_y * hermite_polys[i] * density, random_variable_vec,
+                                       negative_estimating_region, positive_estimating_region, 20000) / density_mass
 
         for j in range(K):
-            Matrix_A[i][j] = double_product_rule(Matrix_A_index[i][j][0], Matrix_A_index[i][j][1], cov_matrix)
+            Matrix_A[i][j] = double_product_rule(index_array[i], index_array[j], cov_matrix)
 
     result_vec = np.linalg.solve(Matrix_A, vector_b)
 
